@@ -1,11 +1,19 @@
 'use client';
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import {
-  Activity,
+  addDays,
+  format,
+  isValid,
+  parseISO,
+  startOfDay,
+  subDays,
+} from 'date-fns';
+import {
   BarChart3,
-  CalendarCheck2,
-  Check,
+  Calendar,
+  CheckCircle2,
+  Clock,
   Download,
   Flame,
   Layers,
@@ -15,59 +23,56 @@ import {
   TrendingUp,
 } from 'lucide-react';
 import { RevisionStage, StudyTopic } from '@/types/study';
-import {
-  PacingMetrics,
-  getTopicCompletedHours,
-  getTopicRemainingHours,
-} from '@/lib/pacingEngine';
-
-export type AnalyticsWindow = 7 | 14 | 30;
-type ManualLogMode = 'add' | 'set';
+import { getTopicRemainingHours, PacingMetrics } from '@/lib/pacingEngine';
+import { useSlidingIndicator } from '@/hooks/useSlidingIndicator';
 
 interface AnalyticsPanelProps {
   topics: StudyTopic[];
   metrics: PacingMetrics;
-  /** Map of local date keys (YYYY-MM-DD) to logged study hours */
-  dailyLogs?: Record<string, number>;
-  /** Called with the updated total hours for a given YYYY-MM-DD key */
-  onUpdateDailyLog?: (dateKey: string, totalHours: number) => void;
+  dailyLogs: Record<string, number>;
+  onUpdateDailyLog: (dateKey: string, totalHours: number) => void;
   dailyTargetHours?: number;
   examDate?: string;
   examTitle?: string;
   restDays?: number[];
 }
 
-interface DayDataPoint {
+type WindowDays = 7 | 14 | 30;
+type LogMode = 'add' | 'set';
+
+interface DayPoint {
   dateKey: string;
   date: Date;
-  weekdayShort: string;
   shortLabel: string;
+  axisLabel: string;
   hours: number;
-  isToday: boolean;
   isRestDay: boolean;
+  isToday: boolean;
   metTarget: boolean;
 }
 
-const WEEKDAY_SHORT = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const;
-const QUICK_ADD_OPTIONS = [0.5, 1, 2] as const;
+const WINDOW_OPTIONS: WindowDays[] = [7, 14, 30];
 
 const STAGE_META: {
   id: RevisionStage;
   label: string;
   barClass: string;
+  dotClass: string;
   badgeClass: string;
 }[] = [
   {
     id: 'first_pass',
     label: '1st Pass',
     barClass: 'bg-slate-400 dark:bg-slate-500',
+    dotClass: 'bg-slate-400 dark:bg-slate-500',
     badgeClass:
-      'border-slate-200 bg-slate-100 text-slate-700 dark:border-slate-600/50 dark:bg-slate-800 dark:text-slate-300',
+      'border-slate-200 bg-slate-50 text-slate-700 dark:border-slate-600/50 dark:bg-slate-800/70 dark:text-slate-300',
   },
   {
     id: 'rev_1',
     label: 'Rev 1',
-    barClass: 'bg-[#4F46E5] dark:bg-indigo-400',
+    barClass: 'bg-indigo-500 dark:bg-indigo-400',
+    dotClass: 'bg-indigo-500 dark:bg-indigo-400',
     badgeClass:
       'border-indigo-200 bg-indigo-50 text-[#4F46E5] dark:border-indigo-500/30 dark:bg-indigo-950/60 dark:text-indigo-300',
   },
@@ -75,151 +80,57 @@ const STAGE_META: {
     id: 'rev_2',
     label: 'Rev 2',
     barClass: 'bg-emerald-500 dark:bg-emerald-400',
+    dotClass: 'bg-emerald-500 dark:bg-emerald-400',
     badgeClass:
       'border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-950/60 dark:text-emerald-300',
   },
 ];
 
+function roundOne(value: number): number {
+  return Number(value.toFixed(1));
+}
+
 function roundTwo(value: number): number {
-  return Math.round(value * 100) / 100;
+  return Number(value.toFixed(2));
 }
 
 function formatHours(value: number): string {
-  const safe = Number.isFinite(value) ? Math.max(0, roundTwo(value)) : 0;
-  if (Number.isInteger(safe)) return String(safe);
-  const oneDecimal = Math.round(safe * 10) / 10;
-  if (Math.abs(safe - oneDecimal) < 0.01) return oneDecimal.toFixed(1);
-  return safe.toFixed(2);
+  const safe = Number.isFinite(value) ? Math.max(0, value) : 0;
+  return Number.isInteger(safe) ? String(safe) : safe.toFixed(1);
 }
 
-function getLocalTodayNoon(): Date {
-  const now = new Date();
-  return new Date(now.getFullYear(), now.getMonth(), now.getDate(), 12, 0, 0, 0);
-}
-
-function parseIsoDateNoon(value?: string): Date | null {
-  if (!value || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
-  const [y, m, d] = value.split('-').map(Number);
-  if (!y || !m || !d) return null;
-  const parsed = new Date(y, m - 1, d, 12, 0, 0, 0);
-  if (
-    parsed.getFullYear() !== y ||
-    parsed.getMonth() !== m - 1 ||
-    parsed.getDate() !== d
-  ) {
-    return null;
-  }
-  return parsed;
-}
-
-function addDays(base: Date, delta: number): Date {
-  return new Date(
-    base.getFullYear(),
-    base.getMonth(),
-    base.getDate() + delta,
-    12,
-    0,
-    0,
-    0
-  );
-}
-
-function toDateKey(date: Date): string {
-  const y = date.getFullYear();
-  const m = String(date.getMonth() + 1).padStart(2, '0');
-  const d = String(date.getDate()).padStart(2, '0');
-  return `${y}-${m}-${d}`;
-}
-
-function formatShortDate(date: Date): string {
-  return date.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
-}
-
-function getSanitizedHours(raw: number | undefined): number {
-  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) return 0;
-  return roundTwo(Math.min(24, raw));
-}
-
-function computeStreaks(
-  logs: Record<string, number>,
-  today: Date
-): { currentStreak: number; bestStreak: number } {
-  const todayKey = toDateKey(today);
-  const startOffset = getSanitizedHours(logs[todayKey]) > 0 ? 0 : -1;
-
-  let currentStreak = 0;
-  for (let offset = startOffset; offset >= -3650; offset -= 1) {
-    const key = toDateKey(addDays(today, offset));
-    if (getSanitizedHours(logs[key]) > 0) {
-      currentStreak += 1;
-    } else {
-      break;
-    }
-  }
-
-  const activeDates = Object.entries(logs)
-    .filter(([, hrs]) => getSanitizedHours(hrs) > 0)
-    .map(([key]) => parseIsoDateNoon(key))
-    .filter((d): d is Date => d !== null)
-    .sort((a, b) => a.getTime() - b.getTime());
-
-  let bestStreak = 0;
-  let running = 0;
-  let prevDate: Date | null = null;
-
-  for (const date of activeDates) {
-    if (prevDate === null) {
-      running = 1;
-    } else {
-      const diffDays = Math.round((date.getTime() - prevDate.getTime()) / 86_400_000);
-      if (diffDays === 1) {
-        running += 1;
-      } else if (diffDays > 1) {
-        running = 1;
-      }
-    }
-    if (running > bestStreak) bestStreak = running;
-    prevDate = date;
-  }
-
-  return { currentStreak, bestStreak };
-}
-
-function getHeatClass(hours: number, target: number): string {
-  if (hours <= 0) return 'bg-[#E2E8F0]/70 dark:bg-[#1E293B]';
-  if (target > 0 && hours >= target) {
-    return 'bg-emerald-500 dark:bg-emerald-400';
-  }
-  const ratio = target > 0 ? hours / target : hours / 4;
-  if (ratio >= 0.65) return 'bg-[#4F46E5] dark:bg-indigo-400';
-  if (ratio >= 0.3) return 'bg-indigo-300 dark:bg-indigo-600/80';
-  return 'bg-indigo-200 dark:bg-indigo-800/80';
+function csvCell(value: string | number | boolean): string {
+  return `"${String(value).replaceAll('"', '""')}"`;
 }
 
 export function AnalyticsPanel({
   topics,
   metrics,
-  dailyLogs = {},
+  dailyLogs,
   onUpdateDailyLog,
   dailyTargetHours,
   examDate,
-  examTitle = 'StudyRunway',
+  examTitle = 'Study Plan',
   restDays = [],
 }: AnalyticsPanelProps) {
   const [mounted, setMounted] = useState(false);
-  const [windowDays, setWindowDays] = useState<AnalyticsWindow>(14);
-  const [selectedDateKey, setSelectedDateKey] = useState('');
-  const [logMode, setLogMode] = useState<ManualLogMode>('add');
-  const [hoursInput, setHoursInput] = useState('1');
-  const [error, setError] = useState<string | null>(null);
+  const [today, setToday] = useState<Date | null>(null);
+  const [windowDays, setWindowDays] = useState<WindowDays>(14);
+  const [selectedDate, setSelectedDate] = useState('');
+  const [logHoursInput, setLogHoursInput] = useState('1');
+  const [logMode, setLogMode] = useState<LogMode>('add');
   const [feedback, setFeedback] = useState<string | null>(null);
-  const [exportedCsv, setExportedCsv] = useState(false);
 
   const feedbackTimerRef = useRef<number | null>(null);
+  const rangeTrack = useSlidingIndicator(windowDays);
+  const modeTrack = useSlidingIndicator(logMode);
 
   useEffect(() => {
+    const now = startOfDay(new Date());
+    setToday(now);
+    setSelectedDate(format(now, 'yyyy-MM-dd'));
     setMounted(true);
-    setSelectedDateKey(toDateKey(getLocalTodayNoon()));
+
     return () => {
       if (feedbackTimerRef.current !== null) {
         window.clearTimeout(feedbackTimerRef.current);
@@ -227,846 +138,799 @@ export function AnalyticsPanel({
     };
   }, []);
 
-  const showFeedback = (text: string) => {
-    setFeedback(text);
+  const showFeedback = (message: string) => {
     if (feedbackTimerRef.current !== null) {
       window.clearTimeout(feedbackTimerRef.current);
     }
+    setFeedback(message);
     feedbackTimerRef.current = window.setTimeout(() => {
       setFeedback(null);
       feedbackTimerRef.current = null;
-    }, 3200);
+    }, 2600);
   };
+
+  const restDaySet = useMemo(
+    () =>
+      new Set(
+        restDays.filter((d) => Number.isInteger(d) && d >= 0 && d <= 6)
+      ),
+    [restDays]
+  );
 
   const effectiveTarget = useMemo(() => {
     const raw =
       typeof dailyTargetHours === 'number' && Number.isFinite(dailyTargetHours)
         ? dailyTargetHours
         : metrics.hoursPerDayNeeded;
-    return raw > 0 ? roundTwo(raw) : 0;
+    return raw > 0 ? roundOne(raw) : 2;
   }, [dailyTargetHours, metrics.hoursPerDayNeeded]);
 
-  const restDaySet = useMemo(
-    () => new Set(restDays.filter((d) => Number.isInteger(d) && d >= 0 && d <= 6)),
-    [restDays]
-  );
-
   const analytics = useMemo(() => {
-    if (!mounted) return null;
-
-    const today = getLocalTodayNoon();
-    const buildSeries = (days: number): DayDataPoint[] => {
-      const points: DayDataPoint[] = [];
-      for (let offset = -(days - 1); offset <= 0; offset += 1) {
-        const date = addDays(today, offset);
-        const key = toDateKey(date);
-        const hours = getSanitizedHours(dailyLogs[key]);
-        points.push({
-          dateKey: key,
-          date,
-          weekdayShort: WEEKDAY_SHORT[date.getDay()],
-          shortLabel: formatShortDate(date),
-          hours,
-          isToday: offset === 0,
-          isRestDay: restDaySet.has(date.getDay()),
-          metTarget: effectiveTarget > 0 && hours >= effectiveTarget,
-        });
-      }
-      return points;
-    };
-
-    const last30 = buildSeries(30);
-    const visibleSeries = last30.slice(30 - windowDays);
-    const last7 = last30.slice(23);
-
-    const windowTotal = roundTwo(
-      visibleSeries.reduce((sum, pt) => sum + pt.hours, 0)
-    );
-    const windowAverage = roundTwo(windowTotal / windowDays);
-    const windowActiveDays = visibleSeries.filter((pt) => pt.hours > 0).length;
-    const windowTargetEligible = visibleSeries.filter(
-      (pt) => !pt.isRestDay || pt.hours > 0
-    );
-    const windowTargetHits = windowTargetEligible.filter((pt) => pt.metTarget).length;
-
-    const last7Total = roundTwo(last7.reduce((sum, pt) => sum + pt.hours, 0));
-    const last7Avg = roundTwo(last7Total / 7);
-
-    const maxLoggedInWindow = visibleSeries.reduce(
-      (max, pt) => Math.max(max, pt.hours),
-      0
-    );
-    const chartMax = Math.max(
-      2,
-      Math.ceil(Math.max(effectiveTarget * 1.25, maxLoggedInWindow))
-    );
-    const targetLinePct =
-      effectiveTarget > 0
-        ? Math.min(95, Math.max(5, (effectiveTarget / chartMax) * 100))
-        : null;
-
-    const { currentStreak, bestStreak } = computeStreaks(dailyLogs, today);
-
-    // Projected completion date based on 7-day rolling average
-    const parsedExam = parseIsoDateNoon(examDate);
-    let projectedHeadline = '—';
-    let projectedSub = 'Log hours to forecast completion';
-    let projectedTone: 'neutral' | 'good' | 'warn' | 'bad' = 'neutral';
-
-    if (metrics.totalHours > 0 && metrics.remainingHours === 0) {
-      projectedHeadline = 'Done';
-      projectedSub = 'All syllabus topics completed';
-      projectedTone = 'good';
-    } else if (last7Avg > 0) {
-      const daysNeeded = Math.ceil(metrics.remainingHours / last7Avg);
-      if (daysNeeded > 365) {
-        projectedHeadline = '1+ yr';
-        projectedSub = `At ${formatHours(last7Avg)}h/day 7-day average`;
-        projectedTone = 'bad';
-      } else {
-        const projectedDate = addDays(today, Math.max(0, daysNeeded - 1));
-        projectedHeadline = formatShortDate(projectedDate);
-        if (parsedExam) {
-          const bufferDays = Math.round(
-            (parsedExam.getTime() - projectedDate.getTime()) / 86_400_000
-          );
-          if (bufferDays > 0) {
-            projectedSub = `${bufferDays}d before exam at ${formatHours(last7Avg)}h/day`;
-            projectedTone = 'good';
-          } else if (bufferDays === 0) {
-            projectedSub = `Finishes on exam day at ${formatHours(last7Avg)}h/day`;
-            projectedTone = 'warn';
-          } else {
-            projectedSub = `${Math.abs(bufferDays)}d past exam at ${formatHours(last7Avg)}h/day`;
-            projectedTone = 'bad';
-          }
-        } else {
-          projectedSub = `~${daysNeeded}d left at ${formatHours(last7Avg)}h/day`;
-          projectedTone = 'neutral';
-        }
-      }
-    }
-
-    // Revision stage readiness summary
     const stageCounts: Record<
       RevisionStage,
-      { topics: number; done: number; completedHours: number; remainingHours: number }
+      { topics: number; remainingHours: number }
     > = {
-      first_pass: { topics: 0, done: 0, completedHours: 0, remainingHours: 0 },
-      rev_1: { topics: 0, done: 0, completedHours: 0, remainingHours: 0 },
-      rev_2: { topics: 0, done: 0, completedHours: 0, remainingHours: 0 },
+      first_pass: { topics: 0, remainingHours: 0 },
+      rev_1: { topics: 0, remainingHours: 0 },
+      rev_2: { topics: 0, remainingHours: 0 },
     };
 
     for (const topic of topics) {
-      const stage: RevisionStage = topic.revisionStage ?? 'first_pass';
-      const bucket = stageCounts[stage];
-      bucket.topics += 1;
-      if (topic.status === 'done') bucket.done += 1;
-      bucket.completedHours += getTopicCompletedHours(topic);
-      bucket.remainingHours += getTopicRemainingHours(topic);
+      const stage = topic.revisionStage ?? 'first_pass';
+      stageCounts[stage].topics += 1;
+      stageCounts[stage].remainingHours = roundOne(
+        stageCounts[stage].remainingHours + getTopicRemainingHours(topic)
+      );
     }
 
-    const totalLoggedAllTime = roundTwo(
-      Math.max(
-        metrics.totalLoggedHours,
-        Object.values(dailyLogs).reduce((sum, val) => sum + getSanitizedHours(val), 0)
+    const totalLoggedAll = roundTwo(
+      Object.values(dailyLogs).reduce(
+        (sum, val) => sum + (Number.isFinite(val) && val > 0 ? val : 0),
+        0
       )
     );
 
+    if (!today) {
+      return {
+        last30: [] as DayPoint[],
+        chartPoints: [] as DayPoint[],
+        chartMax: Math.max(2, effectiveTarget * 1.25),
+        windowHours: 0,
+        activeDays30: 0,
+        studyDaysInWindow: 0,
+        targetHitsInWindow: 0,
+        hitRatePct: 0,
+        avgDaily7: 0,
+        todayLogged: 0,
+        todayMetTarget: false,
+        totalLoggedAll,
+        projectedLabel: 'Calculating...',
+        projectedTone: 'neutral' as 'good' | 'warn' | 'neutral',
+        projectedSub: 'Based on recent 7-day pace',
+        stageCounts,
+      };
+    }
+
+    const todayKey = format(today, 'yyyy-MM-dd');
+    const last30: DayPoint[] = [];
+
+    for (let i = 29; i >= 0; i -= 1) {
+      const d = subDays(today, i);
+      const dateKey = format(d, 'yyyy-MM-dd');
+      const rawHours = dailyLogs[dateKey] ?? 0;
+      const hours = Number.isFinite(rawHours) ? Math.max(0, roundTwo(rawHours)) : 0;
+      const isRestDay = restDaySet.has(d.getDay());
+      const metTarget = hours >= effectiveTarget && effectiveTarget > 0;
+
+      last30.push({
+        dateKey,
+        date: d,
+        shortLabel: format(d, 'EEE, MMM d'),
+        axisLabel: format(d, 'MMM d'),
+        hours,
+        isRestDay,
+        isToday: dateKey === todayKey,
+        metTarget,
+      });
+    }
+
+    const chartPoints = last30.slice(30 - windowDays);
+    const maxHours = Math.max(...chartPoints.map((p) => p.hours), 0);
+    const chartMax = Math.max(2, maxHours * 1.15, effectiveTarget * 1.25);
+    const windowHours = roundTwo(
+      chartPoints.reduce((sum, p) => sum + p.hours, 0)
+    );
+
+    const activeDays30 = last30.filter((p) => p.hours > 0).length;
+    const studyDaysInWindow = chartPoints.filter(
+      (p) => !p.isRestDay || p.hours > 0
+    ).length;
+    const targetHitsInWindow = chartPoints.filter((p) => p.metTarget).length;
+    const hitRatePct =
+      studyDaysInWindow > 0
+        ? Math.min(100, Math.round((targetHitsInWindow / studyDaysInWindow) * 100))
+        : 0;
+
+    const last7 = last30.slice(23);
+    const total7 = last7.reduce((sum, p) => sum + p.hours, 0);
+    const avgDaily7 = roundTwo(total7 / 7);
+    const todayPoint = last30[last30.length - 1];
+    const todayLogged = todayPoint?.hours ?? 0;
+    const todayMetTarget = Boolean(todayPoint?.metTarget);
+
+    let projectedLabel = 'Log study hours';
+    let projectedTone: 'good' | 'warn' | 'neutral' = 'neutral';
+    let projectedSub = 'Add logs to forecast finish date';
+
+    if (topics.length > 0 && metrics.remainingHours === 0) {
+      projectedLabel = 'All Done!';
+      projectedTone = 'good';
+      projectedSub = 'Every syllabus topic is complete';
+    } else if (avgDaily7 > 0) {
+      const daysNeeded = Math.ceil(metrics.remainingHours / avgDaily7);
+      const finishDate = addDays(today, daysNeeded);
+      projectedLabel = format(finishDate, 'MMM d, yyyy');
+
+      if (examDate && isValid(parseISO(examDate))) {
+        const parsedExam = startOfDay(parseISO(examDate));
+        if (finishDate <= parsedExam) {
+          projectedTone = 'good';
+          projectedSub = `At ${formatHours(avgDaily7)}h/day avg • before exam`;
+        } else {
+          projectedTone = 'warn';
+          projectedSub = `At ${formatHours(avgDaily7)}h/day avg • after exam date`;
+        }
+      } else {
+        projectedSub = `At ${formatHours(avgDaily7)}h/day 7-day average`;
+      }
+    }
+
     return {
-      todayKey: toDateKey(today),
       last30,
-      visibleSeries,
-      windowTotal,
-      windowAverage,
-      windowActiveDays,
-      windowTargetHits,
-      windowTargetDenominator: windowTargetEligible.length,
+      chartPoints,
       chartMax,
-      targetLinePct,
-      currentStreak: Math.max(currentStreak, metrics.streakDays),
-      bestStreak: Math.max(bestStreak, metrics.streakDays),
-      totalLoggedAllTime,
-      projectedHeadline,
-      projectedSub,
+      windowHours,
+      activeDays30,
+      studyDaysInWindow,
+      targetHitsInWindow,
+      hitRatePct,
+      avgDaily7,
+      todayLogged,
+      todayMetTarget,
+      totalLoggedAll,
+      projectedLabel,
       projectedTone,
+      projectedSub,
       stageCounts,
     };
-  }, [mounted, dailyLogs, windowDays, effectiveTarget, restDaySet, examDate, metrics, topics]);
+  }, [topics, metrics.remainingHours, dailyLogs, today, restDaySet, effectiveTarget, windowDays, examDate]);
 
-  const selectedDateHours = selectedDateKey
-    ? getSanitizedHours(dailyLogs[selectedDateKey])
-    : 0;
+  const selectedDateCurrentHours = useMemo(() => {
+    if (!selectedDate) return 0;
+    const raw = dailyLogs[selectedDate] ?? 0;
+    return Number.isFinite(raw) ? Math.max(0, roundTwo(raw)) : 0;
+  }, [dailyLogs, selectedDate]);
 
-  const commitManualUpdate = (targetHours: number, description: string) => {
-    if (!onUpdateDailyLog || !selectedDateKey) return;
-    const clamped = roundTwo(Math.max(0, Math.min(24, targetHours)));
-    onUpdateDailyLog(selectedDateKey, clamped);
-    setError(null);
-    showFeedback(description);
-  };
+  const selectedDateLabel = useMemo(() => {
+    if (!selectedDate) return 'Selected day';
+    const parsed = parseISO(selectedDate);
+    return isValid(parsed) ? format(parsed, 'EEE, MMM d, yyyy') : selectedDate;
+  }, [selectedDate]);
 
-  const handleManualSubmit = (e: React.FormEvent<HTMLFormElement>) => {
-    e.preventDefault();
-    if (!onUpdateDailyLog) return;
+  const targetLineBottomPct = useMemo(() => {
+    if (analytics.chartMax <= 0) return 0;
+    return Math.max(4, Math.min(96, (effectiveTarget / analytics.chartMax) * 100));
+  }, [effectiveTarget, analytics.chartMax]);
 
-    if (!parseIsoDateNoon(selectedDateKey)) {
-      setError('Pick a valid date to log study hours.');
+  const handleApplyManualLog = (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!selectedDate || !isValid(parseISO(selectedDate))) {
+      showFeedback('Pick a valid date first.');
       return;
     }
 
-    const parsed = Number.parseFloat(hoursInput);
+    const parsed = Number.parseFloat(logHoursInput);
     if (!Number.isFinite(parsed) || parsed < 0) {
-      setError('Enter a valid number of hours (0 or greater).');
-      return;
-    }
-    if (logMode === 'add' && parsed === 0) {
-      setError('Enter more than 0 hours to add.');
+      showFeedback('Enter 0 or a positive number of hours.');
       return;
     }
 
     const nextTotal =
       logMode === 'add'
-        ? roundTwo(Math.min(24, selectedDateHours + parsed))
-        : roundTwo(Math.min(24, parsed));
+        ? Math.min(24, roundTwo(selectedDateCurrentHours + parsed))
+        : Math.min(24, roundTwo(parsed));
 
-    commitManualUpdate(
-      nextTotal,
+    onUpdateDailyLog(selectedDate, nextTotal);
+    showFeedback(
       logMode === 'add'
-        ? `Added ${formatHours(parsed)}h on ${selectedDateKey} (total ${formatHours(nextTotal)}h).`
-        : `Set ${selectedDateKey} to ${formatHours(nextTotal)}h.`
+        ? `Added ${formatHours(parsed)}h (${formatHours(nextTotal)}h total).`
+        : `Set ${selectedDateLabel} to ${formatHours(nextTotal)}h.`
     );
   };
 
   const handleQuickAdd = (delta: number) => {
-    if (!onUpdateDailyLog || !selectedDateKey) return;
-    const nextTotal = roundTwo(Math.min(24, selectedDateHours + delta));
-    commitManualUpdate(
-      nextTotal,
-      `Added ${formatHours(delta)}h on ${selectedDateKey} (total ${formatHours(nextTotal)}h).`
-    );
+    const targetDate =
+      selectedDate && isValid(parseISO(selectedDate))
+        ? selectedDate
+        : format(new Date(), 'yyyy-MM-dd');
+    const current = Number.isFinite(dailyLogs[targetDate])
+      ? Math.max(0, dailyLogs[targetDate])
+      : 0;
+    const nextTotal = Math.min(24, roundTwo(current + delta));
+    onUpdateDailyLog(targetDate, nextTotal);
+    setSelectedDate(targetDate);
+    showFeedback(`+${formatHours(delta)}h logged (${formatHours(nextTotal)}h total).`);
   };
 
-  const handleClearSelectedDay = () => {
-    if (!onUpdateDailyLog || !selectedDateKey) return;
-    commitManualUpdate(0, `Cleared logged hours for ${selectedDateKey}.`);
+  const handleClearDate = () => {
+    if (!selectedDate) return;
+    onUpdateDailyLog(selectedDate, 0);
+    showFeedback(`Cleared hours for ${selectedDateLabel}.`);
   };
 
   const handleExportCsv = () => {
-    const entries = Object.entries(dailyLogs)
-      .filter(([key, hrs]) => Boolean(parseIsoDateNoon(key)) && getSanitizedHours(hrs) > 0)
-      .sort(([a], [b]) => a.localeCompare(b));
+    const header = 'Date,Day,HoursLogged,DailyTarget,MetTarget,RestDay';
+    const sortedKeys = Array.from(
+      new Set([
+        ...analytics.last30.map((p) => p.dateKey),
+        ...Object.keys(dailyLogs).filter((k) => (dailyLogs[k] ?? 0) > 0),
+      ])
+    ).sort();
 
-    const lines = ['date,hours_logged,daily_target,met_target'];
-    for (const [dateKey, hrs] of entries) {
-      const clean = getSanitizedHours(hrs);
-      const met = effectiveTarget > 0 ? (clean >= effectiveTarget ? 'yes' : 'no') : '';
-      lines.push(`${dateKey},${clean},${effectiveTarget || ''},${met}`);
-    }
+    const rows = sortedKeys.map((dateKey) => {
+      const parsed = parseISO(dateKey);
+      const dayLabel = isValid(parsed) ? format(parsed, 'EEEE') : '';
+      const hours = Number.isFinite(dailyLogs[dateKey])
+        ? Math.max(0, roundTwo(dailyLogs[dateKey]))
+        : 0;
+      const isRest = isValid(parsed) ? restDaySet.has(parsed.getDay()) : false;
+      const met = hours >= effectiveTarget && effectiveTarget > 0;
+      return [
+        csvCell(dateKey),
+        csvCell(dayLabel),
+        hours,
+        effectiveTarget,
+        met ? 'Yes' : 'No',
+        isRest ? 'Yes' : 'No',
+      ].join(',');
+    });
 
-    const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
+    const csv = [header, ...rows].join('\n');
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
+    const slug =
+      examTitle
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-|-$/g, '') || 'studyrunway';
     const link = document.createElement('a');
-    const safeName = examTitle.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'study-log';
     link.href = url;
-    link.download = `${safeName}-study-log.csv`;
+    link.download = `${slug}-study-logs.csv`;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
     URL.revokeObjectURL(url);
-
-    setExportedCsv(true);
-    window.setTimeout(() => setExportedCsv(false), 2000);
+    showFeedback('Exported study logs CSV.');
   };
 
-  if (!mounted || !analytics) {
-    return (
-      <section
-        aria-label="Study analytics"
-        className="print-card rounded-2xl border border-[#E2E8F0] bg-white p-5 shadow-xs sm:p-6 dark:border-[#1E293B] dark:bg-[#0F172A]"
-      >
-        <div className="flex items-center gap-2 text-sm font-medium text-[#64748B] dark:text-slate-400">
-          <BarChart3 className="h-4 w-4 text-[#4F46E5] dark:text-indigo-400" />
-          <span>Loading study analytics...</span>
-        </div>
-      </section>
-    );
-  }
-
-  const totalLoggedEntries = Object.values(dailyLogs).filter(
-    (hrs) => getSanitizedHours(hrs) > 0
-  ).length;
-  const hitRatePct =
-    analytics.windowTargetDenominator > 0
-      ? Math.round(
-          (analytics.windowTargetHits / analytics.windowTargetDenominator) * 100
-        )
-      : 0;
-
-  const projectionColor =
-    analytics.projectedTone === 'good'
-      ? 'text-emerald-600 dark:text-emerald-400'
-      : analytics.projectedTone === 'bad'
-        ? 'text-rose-600 dark:text-rose-400'
-        : analytics.projectedTone === 'warn'
-          ? 'text-amber-600 dark:text-amber-400'
-          : 'text-[#0F172A] dark:text-[#F1F5F9]';
+  const getHeatmapClass = (point: DayPoint): string => {
+    if (point.hours <= 0) {
+      return point.isRestDay
+        ? 'bg-slate-100/70 border-dashed border-slate-300 dark:bg-[#0B1120] dark:border-slate-700'
+        : 'bg-[#F1F5F9] border-[#E2E8F0] dark:bg-[#1E293B]/60 dark:border-[#1E293B]';
+    }
+    const ratio = effectiveTarget > 0 ? point.hours / effectiveTarget : 1;
+    if (ratio >= 1.25) {
+      return 'bg-emerald-600 border-emerald-700 text-white dark:bg-emerald-500 dark:border-emerald-400';
+    }
+    if (ratio >= 1) {
+      return 'bg-emerald-400 border-emerald-500 text-emerald-950 dark:bg-emerald-600/90 dark:border-emerald-500 dark:text-white';
+    }
+    if (ratio >= 0.5) {
+      return 'bg-indigo-300 border-indigo-400 text-indigo-950 dark:bg-indigo-500/70 dark:border-indigo-400 dark:text-white';
+    }
+    return 'bg-indigo-100 border-indigo-200 text-indigo-900 dark:bg-indigo-950/90 dark:border-indigo-700 dark:text-indigo-200';
+  };
 
   return (
-    <section
-      aria-label="Study analytics and logging"
-      className="print-card space-y-5 rounded-2xl border border-[#E2E8F0] bg-white p-5 shadow-xs transition-colors sm:p-6 dark:border-[#1E293B] dark:bg-[#0F172A]"
-    >
-      {/* Header Row */}
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h2 className="inline-flex items-center gap-2 text-base font-bold tracking-tight text-[#0F172A] dark:text-[#F1F5F9]">
-            <BarChart3 className="h-4 w-4 text-[#4F46E5] dark:text-indigo-400" />
-            <span>Study Analytics</span>
-          </h2>
-          <p className="mt-0.5 text-xs text-[#64748B] dark:text-slate-400">
-            Track daily consistency, compare logged hours against pace, and forecast your finish date.
-          </p>
-        </div>
-
-        <div className="no-print flex flex-wrap items-center gap-2">
-          <div
-            role="group"
-            aria-label="Analytics time range"
-            className="inline-flex rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-0.5 dark:border-[#334155] dark:bg-[#1E293B]"
-          >
-            {([7, 14, 30] as const).map((days) => {
-              const active = windowDays === days;
-              return (
-                <button
-                  key={days}
-                  type="button"
-                  aria-pressed={active}
-                  onClick={() => setWindowDays(days)}
-                  className={`rounded-md px-2.5 py-1 text-xs font-semibold transition ${
-                    active
-                      ? 'bg-white text-[#4F46E5] shadow-xs dark:bg-[#0F172A] dark:text-indigo-300'
-                      : 'text-[#64748B] hover:text-[#0F172A] dark:text-slate-400 dark:hover:text-white'
-                  }`}
-                >
-                  {days}d
-                </button>
-              );
-            })}
+    <section aria-label="Study analytics" className="space-y-4">
+      {/* Top 4 Analytics KPI Cards */}
+      <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-4">
+        <article className="print-card animate-stagger-in rounded-2xl border border-[#E2E8F0] bg-white p-4 shadow-xs transition-colors duration-[140ms] dark:border-[#1E293B] dark:bg-[#0F172A]">
+          <div className="flex items-center gap-1.5 text-[11px] font-semibold tracking-wider text-[#64748B] uppercase dark:text-slate-400">
+            <Flame className="h-3.5 w-3.5 text-amber-500" />
+            <span>Study Streak</span>
           </div>
-
-          <button
-            type="button"
-            onClick={handleExportCsv}
-            disabled={totalLoggedEntries === 0}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-2.5 py-1.5 text-xs font-semibold text-[#475569] transition hover:border-[#4F46E5] hover:text-[#4F46E5] disabled:cursor-not-allowed disabled:opacity-40 dark:border-[#334155] dark:bg-[#1E293B] dark:text-slate-200 dark:hover:border-indigo-400 dark:hover:text-indigo-300"
-          >
-            {exportedCsv ? (
-              <>
-                <Check className="h-3.5 w-3.5 text-emerald-500" />
-                <span>Saved CSV</span>
-              </>
-            ) : (
-              <>
-                <Download className="h-3.5 w-3.5" />
-                <span>Export CSV</span>
-              </>
-            )}
-          </button>
-        </div>
-      </div>
-
-      {/* 4 Summary KPI Cards */}
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
-        <div className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC]/80 p-3.5 dark:border-[#1E293B] dark:bg-[#0B1120]/70">
-          <div className="flex items-center justify-between text-[11px] font-semibold tracking-wider text-[#64748B] uppercase dark:text-slate-400">
-            <span className="inline-flex items-center gap-1">
-              <Flame
-                className={`h-3.5 w-3.5 ${
-                  analytics.currentStreak > 0
-                    ? 'text-orange-500 dark:text-orange-400'
-                    : 'text-[#64748B] dark:text-slate-400'
-                }`}
-              />
-              <span>Streak</span>
+          <p className="mt-2 font-mono text-2xl font-bold text-[#0F172A] dark:text-white">
+            {mounted ? metrics.streakDays : 0}
+            <span className="ml-1 font-sans text-xs font-medium text-[#64748B] dark:text-slate-400">
+              {metrics.streakDays === 1 ? 'day' : 'days'}
             </span>
-            <span className="font-mono text-[10px] normal-case">
-              Best: {analytics.bestStreak}d
-            </span>
+          </p>
+          <p className="mt-1 text-xs text-[#64748B] dark:text-slate-400">
+            {mounted ? `${analytics.activeDays30} active in last 30d` : 'Checking logs...'}
+          </p>
+        </article>
+
+        <article
+          className="print-card animate-stagger-in rounded-2xl border border-[#E2E8F0] bg-white p-4 shadow-xs transition-colors duration-[140ms] dark:border-[#1E293B] dark:bg-[#0F172A]"
+          style={{ animationDelay: '28ms' }}
+        >
+          <div className="flex items-center gap-1.5 text-[11px] font-semibold tracking-wider text-[#64748B] uppercase dark:text-slate-400">
+            <Clock className="h-3.5 w-3.5 text-[#4F46E5] dark:text-indigo-400" />
+            <span>Total Logged</span>
           </div>
-          <p
-            className={`mt-2 font-mono text-2xl font-bold tabular-nums ${
-              analytics.currentStreak > 0
-                ? 'text-orange-600 dark:text-orange-400'
-                : 'text-[#0F172A] dark:text-[#F1F5F9]'
-            }`}
-          >
-            {analytics.currentStreak}d
-          </p>
-          <p className="mt-1 text-[11px] text-[#64748B] dark:text-slate-400">
-            {formatHours(analytics.totalLoggedAllTime)}h logged overall
-          </p>
-        </div>
-
-        <div className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC]/80 p-3.5 dark:border-[#1E293B] dark:bg-[#0B1120]/70">
-          <div className="flex items-center justify-between text-[11px] font-semibold tracking-wider text-[#64748B] uppercase dark:text-slate-400">
-            <span className="inline-flex items-center gap-1">
-              <TrendingUp className="h-3.5 w-3.5 text-[#4F46E5] dark:text-indigo-400" />
-              <span>Last {windowDays}d</span>
+          <p className="mt-2 font-mono text-2xl font-bold text-[#0F172A] dark:text-white">
+            {formatHours(analytics.totalLoggedAll)}
+            <span className="ml-1 font-sans text-xs font-medium text-[#64748B] dark:text-slate-400">
+              hrs
             </span>
-            <span className="font-mono text-[10px] normal-case">
-              {analytics.windowActiveDays} active
-            </span>
-          </div>
-          <p className="mt-2 font-mono text-2xl font-bold tabular-nums text-[#0F172A] dark:text-[#F1F5F9]">
-            {formatHours(analytics.windowTotal)}h
           </p>
-          <p className="mt-1 text-[11px] text-[#64748B] dark:text-slate-400">
-            Avg {formatHours(analytics.windowAverage)}h / day
+          <p className="mt-1 text-xs text-[#64748B] dark:text-slate-400">
+            {mounted ? `${formatHours(analytics.todayLogged)}h logged today` : 'Calculating...'}
           </p>
-        </div>
+        </article>
 
-        <div className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC]/80 p-3.5 dark:border-[#1E293B] dark:bg-[#0B1120]/70">
-          <div className="flex items-center justify-between text-[11px] font-semibold tracking-wider text-[#64748B] uppercase dark:text-slate-400">
-            <span className="inline-flex items-center gap-1">
-              <CalendarCheck2 className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+        <article
+          className={`print-card animate-stagger-in rounded-2xl border bg-white p-4 shadow-xs transition-colors duration-[140ms] dark:bg-[#0F172A] ${
+            mounted && analytics.todayMetTarget
+              ? 'animate-goal-pulse border-emerald-300 dark:border-emerald-500/50'
+              : 'border-[#E2E8F0] dark:border-[#1E293B]'
+          }`}
+          style={{ animationDelay: '56ms' }}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold tracking-wider text-[#64748B] uppercase dark:text-slate-400">
+              <Target className="h-3.5 w-3.5 text-emerald-500" />
               <span>Target Hit</span>
             </span>
-            <span className="font-mono text-[10px] normal-case">
-              {effectiveTarget > 0 ? `${formatHours(effectiveTarget)}h goal` : 'No goal'}
-            </span>
-          </div>
-          <p className="mt-2 font-mono text-2xl font-bold tabular-nums text-[#0F172A] dark:text-[#F1F5F9]">
-            {effectiveTarget > 0
-              ? `${analytics.windowTargetHits} / ${analytics.windowTargetDenominator}`
-              : '—'}
-          </p>
-          <p className="mt-1 text-[11px] text-[#64748B] dark:text-slate-400">
-            {effectiveTarget > 0
-              ? `${hitRatePct}% of scheduled study days`
-              : 'Add syllabus topics to set a target'}
-          </p>
-        </div>
-
-        <div className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC]/80 p-3.5 dark:border-[#1E293B] dark:bg-[#0B1120]/70">
-          <div className="flex items-center justify-between text-[11px] font-semibold tracking-wider text-[#64748B] uppercase dark:text-slate-400">
-            <span className="inline-flex items-center gap-1">
-              <Activity className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" />
-              <span>Projected</span>
-            </span>
-            <span className="text-[10px] normal-case">7d pace</span>
-          </div>
-          <p className={`mt-2 font-mono text-2xl font-bold tabular-nums ${projectionColor}`}>
-            {analytics.projectedHeadline}
-          </p>
-          <p className="mt-1 truncate text-[11px] text-[#64748B] dark:text-slate-400">
-            {analytics.projectedSub}
-          </p>
-        </div>
-      </div>
-
-      {/* Daily Hours Bar Chart */}
-      <div className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC]/60 p-4 dark:border-[#1E293B] dark:bg-[#0B1120]/60">
-        <div className="mb-3 flex flex-wrap items-center justify-between gap-2 text-xs">
-          <span className="font-semibold text-[#0F172A] dark:text-[#F1F5F9]">
-            Daily Study Hours ({windowDays}-Day View)
-          </span>
-
-          <div className="flex flex-wrap items-center gap-3 text-[11px] text-[#64748B] dark:text-slate-400">
-            <span className="inline-flex items-center gap-1">
-              <span className="h-2.5 w-2.5 rounded-xs bg-emerald-500" />
-              <span>Met goal</span>
-            </span>
-            <span className="inline-flex items-center gap-1">
-              <span className="h-2.5 w-2.5 rounded-xs bg-[#4F46E5] dark:bg-indigo-400" />
-              <span>Logged</span>
-            </span>
-            {effectiveTarget > 0 && (
-              <span className="inline-flex items-center gap-1">
-                <Target className="h-3 w-3 text-amber-500" />
-                <span>Goal: {formatHours(effectiveTarget)}h</span>
+            {mounted && analytics.todayMetTarget && (
+              <span className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-950/60 dark:text-emerald-300">
+                <CheckCircle2 className="h-3 w-3" />
+                <span>Today hit</span>
               </span>
             )}
           </div>
-        </div>
+          <p className="mt-2 font-mono text-2xl font-bold text-[#0F172A] dark:text-white">
+            {mounted ? `${analytics.hitRatePct}%` : '0%'}
+          </p>
+          <p className="mt-1 text-xs text-[#64748B] dark:text-slate-400">
+            {mounted
+              ? `${analytics.targetHitsInWindow}/${analytics.studyDaysInWindow} days ≥ ${formatHours(effectiveTarget)}h`
+              : `Goal: ${formatHours(effectiveTarget)}h/day`}
+          </p>
+        </article>
 
-        <div className="flex gap-2">
-          {/* Y-Axis labels */}
-          <div className="flex h-44 shrink-0 flex-col justify-between pb-6 text-right font-mono text-[10px] text-[#64748B] dark:text-slate-400">
-            <span>{analytics.chartMax}h</span>
-            <span>{formatHours(analytics.chartMax / 2)}h</span>
-            <span>0h</span>
+        <article
+          className="print-card animate-stagger-in rounded-2xl border border-[#E2E8F0] bg-white p-4 shadow-xs transition-colors duration-[140ms] dark:border-[#1E293B] dark:bg-[#0F172A]"
+          style={{ animationDelay: '84ms' }}
+        >
+          <div className="flex items-center gap-1.5 text-[11px] font-semibold tracking-wider text-[#64748B] uppercase dark:text-slate-400">
+            <TrendingUp
+              className={`h-3.5 w-3.5 ${
+                analytics.projectedTone === 'good'
+                  ? 'text-emerald-500'
+                  : analytics.projectedTone === 'warn'
+                    ? 'text-rose-500'
+                    : 'text-[#4F46E5] dark:text-indigo-400'
+              }`}
+            />
+            <span>Projected Finish</span>
           </div>
+          <p className="mt-2 truncate font-mono text-xl font-bold text-[#0F172A] dark:text-white">
+            {analytics.projectedLabel}
+          </p>
+          <p className="mt-1 truncate text-xs text-[#64748B] dark:text-slate-400">
+            {analytics.projectedSub}
+          </p>
+        </article>
+      </div>
 
-          {/* Chart Bars Area */}
-          <div className="relative min-w-0 flex-1">
-            <div className="relative h-44 pb-6">
-              {/* Grid lines */}
-              <div className="pointer-events-none absolute inset-x-0 top-0 bottom-6 flex flex-col justify-between">
-                <div className="border-t border-[#E2E8F0] dark:border-[#1E293B]" />
-                <div className="border-t border-[#E2E8F0]/70 dark:border-[#1E293B]/80" />
-                <div className="border-t border-[#CBD5E1] dark:border-[#334155]" />
+      {/* Main Chart + Manual Entry Row */}
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+        {/* Daily Study Hours Chart */}
+        <article className="print-card rounded-2xl border border-[#E2E8F0] bg-white p-5 shadow-xs transition-colors duration-[140ms] lg:col-span-8 dark:border-[#1E293B] dark:bg-[#0F172A]">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h3 className="inline-flex items-center gap-2 text-sm font-semibold text-[#0F172A] dark:text-white">
+                <BarChart3 className="h-4 w-4 text-[#4F46E5] dark:text-indigo-400" />
+                <span>Daily Study Hours</span>
+              </h3>
+              <p className="mt-0.5 text-xs text-[#64748B] dark:text-slate-400">
+                {formatHours(analytics.windowHours)}h logged over the last {windowDays} days • Click any bar to edit
+              </p>
+            </div>
+
+            <div className="no-print flex items-center gap-2">
+              <div
+                ref={rangeTrack.containerRef}
+                role="tablist"
+                aria-label="Chart date range"
+                className="relative inline-flex rounded-lg border border-[#E2E8F0] bg-[#F1F5F9] p-0.5 dark:border-[#334155] dark:bg-[#0B1120]"
+              >
+                <span
+                  aria-hidden="true"
+                  className="pointer-events-none absolute top-0 left-0 rounded-md bg-[#4F46E5] shadow-xs"
+                  style={rangeTrack.indicatorStyle}
+                />
+                {WINDOW_OPTIONS.map((days) => {
+                  const active = windowDays === days;
+                  return (
+                    <button
+                      key={days}
+                      ref={rangeTrack.registerRef(days)}
+                      type="button"
+                      role="tab"
+                      aria-selected={active}
+                      onClick={() => setWindowDays(days)}
+                      className={`btn-press relative z-10 rounded-md px-2.5 py-1 text-xs font-semibold ${
+                        active
+                          ? rangeTrack.ready
+                            ? 'text-white'
+                            : 'bg-[#4F46E5] text-white shadow-xs'
+                          : 'text-[#64748B] hover:text-[#0F172A] dark:text-slate-400 dark:hover:text-white'
+                      }`}
+                    >
+                      {days}d
+                    </button>
+                  );
+                })}
               </div>
 
-              {/* Target reference line */}
-              {analytics.targetLinePct !== null && (
-                <div
-                  className="pointer-events-none absolute inset-x-0 z-10 border-t-2 border-dashed border-amber-500/80"
-                  style={{
-                    bottom: `calc(1.5rem + (100% - 1.5rem) * ${analytics.targetLinePct / 100})`,
-                  }}
-                />
-              )}
+              <button
+                type="button"
+                onClick={handleExportCsv}
+                className="btn-press inline-flex items-center gap-1.5 rounded-lg border border-[#E2E8F0] bg-white px-2.5 py-1.5 text-xs font-semibold text-[#475569] hover:border-[#4F46E5] hover:text-[#4F46E5] dark:border-[#334155] dark:bg-[#1E293B] dark:text-slate-300 dark:hover:border-indigo-400 dark:hover:text-indigo-300"
+              >
+                <Download className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Export CSV</span>
+              </button>
+            </div>
+          </div>
 
-              {/* Bars */}
-              <div className="relative z-20 flex h-full items-end gap-1 sm:gap-1.5">
-                {analytics.visibleSeries.map((pt, idx) => {
-                  const heightPct =
+          {/* Bar Chart Stage */}
+          <div className="relative mt-5 h-52 rounded-xl border border-[#E2E8F0]/70 bg-[#F8FAFC] px-3 pt-5 pb-3 dark:border-[#1E293B] dark:bg-[#0B1120]">
+            {/* Target Dashed Line */}
+            {mounted && (
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute right-3 left-3 z-10 border-t border-dashed border-emerald-500/70 dark:border-emerald-400/60"
+                style={{ bottom: `calc(${targetLineBottomPct}% + 12px)` }}
+              >
+                <span className="absolute -top-2.5 right-0 rounded bg-[#F8FAFC] px-1 font-mono text-[10px] font-semibold text-emerald-700 dark:bg-[#0B1120] dark:text-emerald-300">
+                  Target {formatHours(effectiveTarget)}h
+                </span>
+              </div>
+            )}
+
+            <div
+              key={`bars-${windowDays}`}
+              className="relative z-20 flex h-full items-end gap-1 sm:gap-1.5"
+            >
+              {mounted &&
+                analytics.chartPoints.map((pt, idx) => {
+                  const scaleY =
                     pt.hours > 0
-                      ? Math.max(4, Math.min(100, (pt.hours / analytics.chartMax) * 100))
-                      : 0;
-                  const isSelected = selectedDateKey === pt.dateKey;
-                  const showLabel =
-                    windowDays === 7 ||
-                    (windowDays === 14 && (idx % 2 === 0 || pt.isToday)) ||
-                    (windowDays === 30 && (idx % 5 === 0 || pt.isToday));
-
+                      ? Math.max(0.04, Math.min(1, pt.hours / analytics.chartMax))
+                      : 0.025;
+                  const isSelected = selectedDate === pt.dateKey;
                   const barColorClass = pt.metTarget
-                    ? 'bg-emerald-500 hover:bg-emerald-600 dark:bg-emerald-400 dark:hover:bg-emerald-300'
+                    ? 'bg-emerald-500 dark:bg-emerald-400'
                     : pt.hours > 0
-                      ? 'bg-[#4F46E5] hover:bg-indigo-600 dark:bg-indigo-400 dark:hover:bg-indigo-300'
+                      ? 'bg-[#4F46E5] dark:bg-indigo-400'
                       : pt.isRestDay
-                        ? 'border border-dashed border-amber-300 bg-amber-100/50 dark:border-amber-500/40 dark:bg-amber-950/30'
-                        : 'bg-[#E2E8F0]/70 hover:bg-[#CBD5E1] dark:bg-[#1E293B] dark:hover:bg-[#334155]';
+                        ? 'bg-slate-300/70 dark:bg-slate-700/70'
+                        : 'bg-slate-200 dark:bg-slate-700';
 
                   return (
                     <button
                       key={pt.dateKey}
                       type="button"
-                      onClick={() => {
-                        setSelectedDateKey(pt.dateKey);
-                        setError(null);
-                      }}
-                      title={`${pt.weekdayShort}, ${pt.shortLabel}: ${formatHours(pt.hours)}h logged${
+                      onClick={() => setSelectedDate(pt.dateKey)}
+                      title={`${pt.shortLabel}: ${formatHours(pt.hours)}h${
                         pt.isRestDay ? ' (Rest day)' : ''
                       }`}
-                      aria-label={`${pt.weekdayShort}, ${pt.shortLabel}: ${formatHours(pt.hours)} hours logged. Click to select date.`}
-                      className="group flex h-full flex-1 flex-col items-center justify-end focus:outline-none"
+                      aria-label={`${pt.shortLabel}: ${formatHours(pt.hours)} hours`}
+                      className={`group relative flex h-full flex-1 flex-col items-center justify-end rounded-md focus:outline-none ${
+                        isSelected
+                          ? 'ring-2 ring-[#4F46E5]/50 ring-offset-1 ring-offset-[#F8FAFC] dark:ring-indigo-300/60 dark:ring-offset-[#0B1120]'
+                          : ''
+                      }`}
                     >
-                      <div className="relative flex w-full flex-1 items-end justify-center">
-                        <div
-                          className={`w-full max-w-[34px] rounded-t-md transition-all duration-200 ${barColorClass} ${
-                            isSelected
-                              ? 'ring-2 ring-[#4F46E5] ring-offset-1 ring-offset-[#F8FAFC] dark:ring-indigo-300 dark:ring-offset-[#0B1120]'
-                              : ''
-                          }`}
-                          style={{
-                            height: pt.hours > 0 ? `${heightPct}%` : '4px',
-                          }}
-                        />
-                        {pt.hours > 0 && windowDays <= 14 && (
-                          <span className="pointer-events-none absolute -top-5 hidden font-mono text-[10px] font-semibold text-[#0F172A] group-hover:block sm:block dark:text-[#F1F5F9]">
-                            {formatHours(pt.hours)}
-                          </span>
-                        )}
-                      </div>
-
-                      <span
-                        className={`mt-1.5 h-4 font-mono text-[9px] leading-4 sm:text-[10px] ${
-                          pt.isToday
-                            ? 'font-bold text-[#4F46E5] dark:text-indigo-300'
-                            : 'text-[#64748B] dark:text-slate-400'
-                        }`}
-                      >
-                        {showLabel
-                          ? windowDays === 7
-                            ? pt.weekdayShort
-                            : pt.shortLabel.replace(' ', '\u00A0')
-                          : ''}
-                      </span>
+                      <div
+                        className={`animate-bar-rise h-full w-full max-w-[34px] origin-bottom rounded-t-md transition-[transform,background-color] duration-[220ms] ease-[cubic-bezier(0.23,1,0.32,1)] group-hover:brightness-110 ${barColorClass}`}
+                        style={
+                          {
+                            transform: `scaleY(${scaleY})`,
+                            '--bar-scale': scaleY,
+                            animationDelay: `${Math.min(idx * 18, 180)}ms`,
+                          } as CSSProperties
+                        }
+                      />
                     </button>
                   );
                 })}
-              </div>
             </div>
           </div>
-        </div>
 
-        <p className="no-print mt-2 text-[11px] text-[#64748B] dark:text-slate-400">
-          Tip: Click any bar to select that date below and add or edit logged study hours.
-        </p>
-      </div>
-
-      {/* Manual Study Hours Logger */}
-      <div className="no-print rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-4 dark:border-[#1E293B] dark:bg-[#0B1120]/70">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h3 className="text-xs font-bold tracking-wider text-[#0F172A] uppercase dark:text-[#F1F5F9]">
-              Manual Study Log
-            </h3>
-            <p className="mt-0.5 text-xs text-[#64748B] dark:text-slate-400">
-              {selectedDateKey ? (
-                <>
-                  Logged on <span className="font-mono font-semibold">{selectedDateKey}</span>:{' '}
-                  <span className="font-mono font-bold text-[#0F172A] dark:text-[#F1F5F9]">
-                    {formatHours(selectedDateHours)}h
-                  </span>
-                </>
-              ) : (
-                'Pick a date to log offline study time.'
-              )}
-            </p>
-          </div>
-
-          <div className="inline-flex rounded-lg border border-[#E2E8F0] bg-white p-0.5 dark:border-[#334155] dark:bg-[#1E293B]">
-            <button
-              type="button"
-              aria-pressed={logMode === 'add'}
-              onClick={() => setLogMode('add')}
-              className={`rounded-md px-2.5 py-1 text-[11px] font-semibold transition ${
-                logMode === 'add'
-                  ? 'bg-[#4F46E5] text-white'
-                  : 'text-[#64748B] hover:text-[#0F172A] dark:text-slate-400 dark:hover:text-white'
-              }`}
-            >
-              Add To Day
-            </button>
-            <button
-              type="button"
-              aria-pressed={logMode === 'set'}
-              onClick={() => setLogMode('set')}
-              className={`rounded-md px-2.5 py-1 text-[11px] font-semibold transition ${
-                logMode === 'set'
-                  ? 'bg-[#4F46E5] text-white'
-                  : 'text-[#64748B] hover:text-[#0F172A] dark:text-slate-400 dark:hover:text-white'
-              }`}
-            >
-              Set Exact
-            </button>
-          </div>
-        </div>
-
-        <form
-          onSubmit={handleManualSubmit}
-          noValidate
-          className="mt-3 flex flex-wrap items-end gap-2.5"
-        >
-          <div>
-            <label
-              htmlFor="analytics-log-date"
-              className="mb-1 block text-[11px] font-semibold text-[#475569] dark:text-slate-300"
-            >
-              Date
-            </label>
-            <input
-              id="analytics-log-date"
-              type="date"
-              value={selectedDateKey}
-              max={analytics.todayKey}
-              onChange={(e) => {
-                setSelectedDateKey(e.target.value);
-                setError(null);
-              }}
-              className="rounded-lg border border-[#E2E8F0] bg-white px-2.5 py-2 font-mono text-xs text-[#0F172A] focus:border-[#4F46E5] focus:outline-none dark:border-[#334155] dark:bg-[#1E293B] dark:text-[#F1F5F9] dark:focus:border-indigo-400"
-            />
-          </div>
-
-          <div className="w-28">
-            <label
-              htmlFor="analytics-log-hours"
-              className="mb-1 block text-[11px] font-semibold text-[#475569] dark:text-slate-300"
-            >
-              Hours
-            </label>
-            <input
-              id="analytics-log-hours"
-              type="number"
-              min={logMode === 'add' ? '0.25' : '0'}
-              max="24"
-              step="0.25"
-              value={hoursInput}
-              onChange={(e) => {
-                setHoursInput(e.target.value);
-                if (error) setError(null);
-              }}
-              className="w-full rounded-lg border border-[#E2E8F0] bg-white px-2.5 py-2 font-mono text-xs text-[#0F172A] focus:border-[#4F46E5] focus:outline-none dark:border-[#334155] dark:bg-[#1E293B] dark:text-[#F1F5F9] dark:focus:border-indigo-400"
-            />
-          </div>
-
-          <button
-            type="submit"
-            disabled={!onUpdateDailyLog}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-[#4F46E5] px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-40"
-          >
-            <Plus className="h-3.5 w-3.5" />
-            <span>{logMode === 'add' ? 'Add Hours' : 'Save Total'}</span>
-          </button>
-
-          <div className="flex items-center gap-1.5">
-            {QUICK_ADD_OPTIONS.map((delta) => (
-              <button
-                key={delta}
-                type="button"
-                disabled={!onUpdateDailyLog}
-                onClick={() => handleQuickAdd(delta)}
-                className="rounded-lg border border-[#E2E8F0] bg-white px-2.5 py-2 font-mono text-xs font-semibold text-[#475569] transition hover:border-[#4F46E5] hover:text-[#4F46E5] disabled:cursor-not-allowed disabled:opacity-40 dark:border-[#334155] dark:bg-[#1E293B] dark:text-slate-300 dark:hover:border-indigo-400 dark:hover:text-indigo-300"
-              >
-                +{delta}h
-              </button>
-            ))}
-          </div>
-
-          {selectedDateHours > 0 && onUpdateDailyLog && (
-            <button
-              type="button"
-              onClick={handleClearSelectedDay}
-              title={`Clear hours for ${selectedDateKey}`}
-              className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-2 text-xs font-semibold text-rose-700 transition hover:bg-rose-100 dark:border-rose-500/30 dark:bg-rose-950/50 dark:text-rose-300"
-            >
-              <Trash2 className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">Clear</span>
-            </button>
+          {mounted && analytics.chartPoints.length > 0 && (
+            <div className="mt-2 flex items-center justify-between font-mono text-[10px] text-[#64748B] dark:text-slate-400">
+              <span>{analytics.chartPoints[0].axisLabel}</span>
+              <span>
+                {analytics.chartPoints[Math.floor(analytics.chartPoints.length / 2)].axisLabel}
+              </span>
+              <span>Today</span>
+            </div>
           )}
-        </form>
+        </article>
 
-        {!onUpdateDailyLog && (
-          <p className="mt-2 text-[11px] text-[#64748B] dark:text-slate-400">
-            Manual logging activates once connected to <code className="font-mono">onUpdateDailyLog</code> in <code className="font-mono">page.tsx</code>.
+        {/* Manual Daily Log Card */}
+        <article className="no-print rounded-2xl border border-[#E2E8F0] bg-white p-5 shadow-xs transition-colors duration-[140ms] lg:col-span-4 dark:border-[#1E293B] dark:bg-[#0F172A]">
+          <h3 className="inline-flex items-center gap-2 text-sm font-semibold text-[#0F172A] dark:text-white">
+            <Calendar className="h-4 w-4 text-[#4F46E5] dark:text-indigo-400" />
+            <span>Log Study Hours</span>
+          </h3>
+          <p className="mt-0.5 text-xs text-[#64748B] dark:text-slate-400">
+            {selectedDateLabel} •{' '}
+            <span className="font-mono font-semibold text-[#0F172A] dark:text-slate-200">
+              {formatHours(selectedDateCurrentHours)}h
+            </span>{' '}
+            logged
           </p>
-        )}
 
-        {error && (
-          <p role="alert" className="mt-2 text-xs font-medium text-rose-600 dark:text-rose-400">
-            {error}
-          </p>
-        )}
+          <form onSubmit={handleApplyManualLog} className="mt-4 space-y-3">
+            <div>
+              <label
+                htmlFor="analytics-log-date"
+                className="mb-1 block text-[11px] font-semibold tracking-wider text-[#64748B] uppercase dark:text-slate-400"
+              >
+                Date
+              </label>
+              <input
+                id="analytics-log-date"
+                type="date"
+                value={selectedDate}
+                onChange={(e) => setSelectedDate(e.target.value)}
+                className="w-full rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-2 font-mono text-xs text-[#0F172A] transition-colors focus:border-[#4F46E5] focus:bg-white focus:outline-none dark:border-[#334155] dark:bg-[#0B1120] dark:text-white dark:focus:border-indigo-400 dark:focus:bg-[#0F172A]"
+              />
+            </div>
 
-        {feedback && (
-          <p
-            role="status"
-            aria-live="polite"
-            className="mt-2 inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-300"
-          >
-            <Check className="h-3.5 w-3.5" />
-            <span>{feedback}</span>
-          </p>
-        )}
+            <div>
+              <label
+                htmlFor="analytics-log-hours"
+                className="mb-1 block text-[11px] font-semibold tracking-wider text-[#64748B] uppercase dark:text-slate-400"
+              >
+                Hours
+              </label>
+              <input
+                id="analytics-log-hours"
+                type="number"
+                min="0"
+                max="24"
+                step="0.25"
+                value={logHoursInput}
+                onChange={(e) => setLogHoursInput(e.target.value)}
+                className="w-full rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-2 font-mono text-xs text-[#0F172A] transition-colors focus:border-[#4F46E5] focus:bg-white focus:outline-none dark:border-[#334155] dark:bg-[#0B1120] dark:text-white dark:focus:border-indigo-400 dark:focus:bg-[#0F172A]"
+              />
+            </div>
+
+            {/* Sliding Add / Set Mode Switch */}
+            <div
+              ref={modeTrack.containerRef}
+              role="tablist"
+              aria-label="Log entry mode"
+              className="relative grid grid-cols-2 rounded-lg border border-[#E2E8F0] bg-[#F1F5F9] p-0.5 dark:border-[#334155] dark:bg-[#0B1120]"
+            >
+              <span
+                aria-hidden="true"
+                className="pointer-events-none absolute top-0 left-0 rounded-md bg-[#4F46E5] shadow-xs"
+                style={modeTrack.indicatorStyle}
+              />
+              <button
+                ref={modeTrack.registerRef('add')}
+                type="button"
+                role="tab"
+                aria-selected={logMode === 'add'}
+                onClick={() => setLogMode('add')}
+                className={`btn-press relative z-10 rounded-md py-1.5 text-xs font-semibold ${
+                  logMode === 'add'
+                    ? modeTrack.ready
+                      ? 'text-white'
+                      : 'bg-[#4F46E5] text-white shadow-xs'
+                    : 'text-[#64748B] hover:text-[#0F172A] dark:text-slate-400 dark:hover:text-white'
+                }`}
+              >
+                Add To Day
+              </button>
+              <button
+                ref={modeTrack.registerRef('set')}
+                type="button"
+                role="tab"
+                aria-selected={logMode === 'set'}
+                onClick={() => setLogMode('set')}
+                className={`btn-press relative z-10 rounded-md py-1.5 text-xs font-semibold ${
+                  logMode === 'set'
+                    ? modeTrack.ready
+                      ? 'text-white'
+                      : 'bg-[#4F46E5] text-white shadow-xs'
+                    : 'text-[#64748B] hover:text-[#0F172A] dark:text-slate-400 dark:hover:text-white'
+                }`}
+              >
+                Set Exact
+              </button>
+            </div>
+
+            {/* Quick Add Chips */}
+            <div className="grid grid-cols-3 gap-1.5">
+              {[0.5, 1, 2].map((delta) => (
+                <button
+                  key={delta}
+                  type="button"
+                  onClick={() => handleQuickAdd(delta)}
+                  className="btn-press rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] py-1.5 font-mono text-xs font-semibold text-[#475569] hover:border-[#4F46E5] hover:text-[#4F46E5] dark:border-[#334155] dark:bg-[#1E293B] dark:text-slate-200 dark:hover:border-indigo-400 dark:hover:text-indigo-300"
+                >
+                  +{formatHours(delta)}h
+                </button>
+              ))}
+            </div>
+
+            <div className="flex items-center gap-2 pt-1">
+              <button
+                type="submit"
+                className="btn-press inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-[#4F46E5] px-3 py-2 text-xs font-semibold text-white shadow-xs hover:bg-indigo-700"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                <span>{logMode === 'add' ? 'Add Hours' : 'Save Total'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleClearDate}
+                disabled={selectedDateCurrentHours === 0}
+                title="Clear hours for this date"
+                className="btn-press inline-flex items-center gap-1 rounded-xl border border-[#E2E8F0] bg-white px-3 py-2 text-xs font-semibold text-[#64748B] hover:border-rose-300 hover:text-rose-600 disabled:cursor-not-allowed disabled:opacity-40 dark:border-[#334155] dark:bg-[#1E293B] dark:text-slate-300 dark:hover:border-rose-500/40 dark:hover:text-rose-300"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                <span>Clear</span>
+              </button>
+            </div>
+
+            {feedback && (
+              <p
+                role="status"
+                aria-live="polite"
+                className="animate-stagger-in flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-[11px] font-medium text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-950/60 dark:text-emerald-300"
+              >
+                <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                <span>{feedback}</span>
+              </p>
+            )}
+          </form>
+        </article>
       </div>
 
-      {/* Bottom Row: 30-Day Consistency Strip + Revision Stage Readiness */}
+      {/* Bottom Heatmap + Revision Stage Breakdown */}
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
-        {/* 30-Day Mini Heatmap */}
-        <div className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC]/60 p-4 lg:col-span-6 dark:border-[#1E293B] dark:bg-[#0B1120]/60">
+        {/* 30-Day Consistency Heatmap */}
+        <article className="print-card rounded-2xl border border-[#E2E8F0] bg-white p-5 shadow-xs transition-colors duration-[140ms] lg:col-span-6 dark:border-[#1E293B] dark:bg-[#0F172A]">
           <div className="flex items-center justify-between gap-2">
-            <h3 className="text-xs font-bold tracking-wider text-[#0F172A] uppercase dark:text-[#F1F5F9]">
-              30-Day Consistency Strip
-            </h3>
-            <div className="flex items-center gap-1 text-[10px] text-[#64748B] dark:text-slate-400">
+            <div>
+              <h3 className="text-sm font-semibold text-[#0F172A] dark:text-white">
+                30-Day Consistency Heatmap
+              </h3>
+              <p className="mt-0.5 text-xs text-[#64748B] dark:text-slate-400">
+                Each tile is one day • click to inspect or update
+              </p>
+            </div>
+            <div className="hidden items-center gap-1 text-[10px] text-[#64748B] sm:flex dark:text-slate-400">
               <span>Less</span>
-              <span className="h-2.5 w-2.5 rounded-xs bg-[#E2E8F0]/70 dark:bg-[#1E293B]" />
-              <span className="h-2.5 w-2.5 rounded-xs bg-indigo-300 dark:bg-indigo-600/80" />
-              <span className="h-2.5 w-2.5 rounded-xs bg-[#4F46E5] dark:bg-indigo-400" />
-              <span className="h-2.5 w-2.5 rounded-xs bg-emerald-500 dark:bg-emerald-400" />
+              <span className="h-2.5 w-2.5 rounded-[3px] border border-[#E2E8F0] bg-[#F1F5F9] dark:border-[#1E293B] dark:bg-[#1E293B]" />
+              <span className="h-2.5 w-2.5 rounded-[3px] bg-indigo-200 dark:bg-indigo-900" />
+              <span className="h-2.5 w-2.5 rounded-[3px] bg-indigo-400 dark:bg-indigo-500" />
+              <span className="h-2.5 w-2.5 rounded-[3px] bg-emerald-400 dark:bg-emerald-600" />
+              <span className="h-2.5 w-2.5 rounded-[3px] bg-emerald-600 dark:bg-emerald-400" />
               <span>More</span>
             </div>
           </div>
 
-          <div className="mt-3 grid grid-cols-10 gap-1.5">
-            {analytics.last30.map((pt) => (
-              <button
-                key={`heat-${pt.dateKey}`}
-                type="button"
-                onClick={() => {
-                  setSelectedDateKey(pt.dateKey);
-                  setError(null);
-                }}
-                title={`${pt.weekdayShort}, ${pt.shortLabel}: ${formatHours(pt.hours)}h`}
-                aria-label={`${pt.shortLabel}: ${formatHours(pt.hours)} hours`}
-                className={`h-6 w-full rounded-md transition ${getHeatClass(
-                  pt.hours,
-                  effectiveTarget
-                )} ${
-                  pt.isToday
-                    ? 'ring-2 ring-amber-500 ring-offset-1 ring-offset-[#F8FAFC] dark:ring-offset-[#0B1120]'
-                    : selectedDateKey === pt.dateKey
-                      ? 'ring-2 ring-[#4F46E5] ring-offset-1 ring-offset-[#F8FAFC] dark:ring-indigo-300 dark:ring-offset-[#0B1120]'
-                      : ''
-                }`}
-              />
-            ))}
+          <div className="mt-4 grid grid-cols-10 gap-1.5 sm:gap-2">
+            {mounted &&
+              analytics.last30.map((point, idx) => {
+                const isSelected = selectedDate === point.dateKey;
+                return (
+                  <button
+                    key={point.dateKey}
+                    type="button"
+                    onClick={() => setSelectedDate(point.dateKey)}
+                    title={`${point.shortLabel}: ${formatHours(point.hours)}h${
+                      point.isRestDay ? ' (Rest day)' : ''
+                    }`}
+                    aria-label={`${point.shortLabel}: ${formatHours(point.hours)} hours`}
+                    className={`animate-stagger-in btn-press flex aspect-square items-center justify-center rounded-lg border font-mono text-[10px] font-semibold ${getHeatmapClass(
+                      point
+                    )} ${
+                      isSelected
+                        ? 'ring-2 ring-[#4F46E5] ring-offset-1 ring-offset-white dark:ring-indigo-300 dark:ring-offset-[#0F172A]'
+                        : ''
+                    }`}
+                    style={{ animationDelay: `${Math.min(idx * 6, 160)}ms` }}
+                  >
+                    {format(point.date, 'd')}
+                  </button>
+                );
+              })}
           </div>
-          <p className="mt-2.5 text-[11px] text-[#64748B] dark:text-slate-400">
-            Amber ring marks today. Click any tile to jump to that date.
-          </p>
-        </div>
+        </article>
 
         {/* Revision Stage Readiness */}
-        <div className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC]/60 p-4 lg:col-span-6 dark:border-[#1E293B] dark:bg-[#0B1120]/60">
-          <h3 className="inline-flex items-center gap-1.5 text-xs font-bold tracking-wider text-[#0F172A] uppercase dark:text-[#F1F5F9]">
-            <Layers className="h-3.5 w-3.5 text-[#4F46E5] dark:text-indigo-400" />
-            <span>Revision Stage Readiness</span>
-          </h3>
-
-          {topics.length === 0 ? (
-            <p className="mt-3 text-xs italic text-[#64748B] dark:text-slate-400">
-              Add syllabus topics to track how many chapters reached Rev 1 and Rev 2.
-            </p>
-          ) : (
-            <div className="mt-3 space-y-3">
-              {/* Segmented distribution bar */}
-              <div
-                className="flex h-3 w-full overflow-hidden rounded-full bg-[#E2E8F0] dark:bg-[#1E293B]"
-                role="img"
-                aria-label="Distribution of topics across revision stages"
-              >
-                {STAGE_META.map((stage) => {
-                  const count = analytics.stageCounts[stage.id].topics;
-                  if (count === 0) return null;
-                  const pct = (count / topics.length) * 100;
-                  return (
-                    <div
-                      key={`seg-${stage.id}`}
-                      title={`${stage.label}: ${count} topic(s) (${Math.round(pct)}%)`}
-                      className={`h-full transition-all duration-300 ${stage.barClass}`}
-                      style={{ width: `${pct}%` }}
-                    />
-                  );
-                })}
-              </div>
-
-              <div className="grid grid-cols-3 gap-2">
-                {STAGE_META.map((stage) => {
-                  const stats = analytics.stageCounts[stage.id];
-                  const pct =
-                    topics.length > 0
-                      ? Math.round((stats.topics / topics.length) * 100)
-                      : 0;
-                  return (
-                    <div
-                      key={stage.id}
-                      className="rounded-lg border border-[#E2E8F0] bg-white p-2.5 dark:border-[#1E293B] dark:bg-[#0F172A]"
-                    >
-                      <span
-                        className={`inline-flex rounded border px-1.5 py-0.5 text-[10px] font-semibold ${stage.badgeClass}`}
-                      >
-                        {stage.label}
-                      </span>
-                      <p className="mt-1.5 font-mono text-lg font-bold text-[#0F172A] dark:text-[#F1F5F9]">
-                        {stats.topics}
-                        <span className="ml-1 text-[11px] font-medium text-[#64748B] dark:text-slate-400">
-                          ({pct}%)
-                        </span>
-                      </p>
-                      <p className="mt-0.5 font-mono text-[10px] text-[#64748B] dark:text-slate-400">
-                        {formatHours(stats.remainingHours)}h left
-                      </p>
-                    </div>
-                  );
-                })}
-              </div>
+        <article className="print-card rounded-2xl border border-[#E2E8F0] bg-white p-5 shadow-xs transition-colors duration-[140ms] lg:col-span-6 dark:border-[#1E293B] dark:bg-[#0F172A]">
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <h3 className="inline-flex items-center gap-2 text-sm font-semibold text-[#0F172A] dark:text-white">
+                <Layers className="h-4 w-4 text-[#4F46E5] dark:text-indigo-400" />
+                <span>Revision Stage Readiness</span>
+              </h3>
+              <p className="mt-0.5 text-xs text-[#64748B] dark:text-slate-400">
+                Distribution of {topics.length} {topics.length === 1 ? 'topic' : 'topics'} across study passes
+              </p>
             </div>
-          )}
-        </div>
+          </div>
+
+          <div
+            className="relative mt-4 h-3 w-full overflow-hidden rounded-full bg-[#E2E8F0] dark:bg-[#1E293B]"
+            role="img"
+            aria-label="Distribution of topics across revision stages"
+          >
+            {(() => {
+              let offsetPct = 0;
+              return STAGE_META.map((stage) => {
+                const count = analytics.stageCounts[stage.id].topics;
+                const fraction = topics.length > 0 ? count / topics.length : 0;
+                const currentOffset = offsetPct;
+                offsetPct += fraction * 100;
+                return (
+                  <div
+                    key={`seg-${stage.id}`}
+                    title={`${stage.label}: ${count} topic(s) (${Math.round(fraction * 100)}%)`}
+                    className={`absolute inset-y-0 left-0 w-full origin-left transition-transform duration-[260ms] ease-[cubic-bezier(0.23,1,0.32,1)] ${stage.barClass}`}
+                    style={{
+                      transform: `translate3d(${currentOffset}%, 0, 0) scaleX(${fraction})`,
+                    }}
+                  />
+                );
+              });
+            })()}
+          </div>
+
+          <div className="mt-4 grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+            {STAGE_META.map((stage) => {
+              const info = analytics.stageCounts[stage.id];
+              const pct =
+                topics.length > 0 ? Math.round((info.topics / topics.length) * 100) : 0;
+              return (
+                <div
+                  key={stage.id}
+                  className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-3 dark:border-[#1E293B] dark:bg-[#0B1120]"
+                >
+                  <span
+                    className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${stage.badgeClass}`}
+                  >
+                    <span className={`h-1.5 w-1.5 rounded-full ${stage.dotClass}`} />
+                    {stage.label}
+                  </span>
+                  <p className="mt-2 font-mono text-lg font-bold text-[#0F172A] dark:text-white">
+                    {info.topics}
+                    <span className="ml-1 font-sans text-xs font-medium text-[#64748B] dark:text-slate-400">
+                      ({pct}%)
+                    </span>
+                  </p>
+                  <p className="text-[11px] text-[#64748B] dark:text-slate-400">
+                    {formatHours(info.remainingHours)}h left
+                  </p>
+                </div>
+              );
+            })}
+          </div>
+        </article>
       </div>
     </section>
   );
